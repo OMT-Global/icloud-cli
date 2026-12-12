@@ -18,6 +18,96 @@ import Testing
     #expect(second.hits.map(\.recordId) == ["d1"])
 }
 
+@Test func federatedSearchRejectsInvalidBoundsAtTheCLI() throws {
+    let root = try federatedSearchFixture("invalid-bounds")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let arguments = ["icloud-cli", "search", "plan", "--archive-dir", root.path]
+    for (options, expected) in [
+        (["--since", "not-a-date"], "--since"),
+        (["--until", "2026-02-30T00:00:00Z"], "--until"),
+        (["--since", "2026-07-10T00:00:00Zextra"], "--since"),
+        (["--until", "2026-07-10T12:34:56"], "--until"),
+        (["--since", "2026-07-10T09:00:00Z", "--until", "2026-07-10T10:00:00+02:00"], "--until"),
+    ] {
+        let runner = CommandRunner(output: { _ in Issue.record("Unexpected results for invalid bounds") },
+                                   errorOutput: { message in #expect(message.contains(expected)) })
+        #expect(runner.run(arguments: arguments + options) == 1)
+    }
+}
+
+@Test func federatedSearchFiltersAndPaginatesByInstant() throws {
+    let root = try federatedSearchFixture("instants")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = ProviderArchiveStore(rootDirectory: root)
+    _ = try store.sync(searchBatch(provider: "drive", records: [
+        searchRecord("early", "Plan", "2026-07-10T10:00:00+02:00"),
+        searchRecord("a", "Plan", "2026-07-10T11:00:00+02:00"),
+        searchRecord("b", "Plan", "2026-07-10T09:00:00Z"),
+        searchRecord("late", "Plan", "2026-07-10T08:00:00.123456789-01:00"),
+        searchRecord("outside", "Plan", "2026-07-10T09:00:00.123456790Z"),
+        searchRecord("unknown", "Plan", "not-a-date"),
+    ]), budget: .defaultPolling)
+    _ = try store.sync(searchBatch(provider: "shortcuts", records: [
+        searchRecord("s", "Plan", "2026-07-10T09:00:00.000Z"),
+    ]), budget: .defaultPolling)
+
+    let engine = FederatedArchiveSearch(archiveDirectory: root)
+    func page(_ cursor: String?) throws -> FederatedSearchPage {
+        try engine.search(FederatedSearchRequest(query: "plan", providers: [], since: "2026-07-10T10:00:00+01:00",
+            until: "2026-07-10T09:00:00.123456789Z", limit: 2, cursor: cursor,
+            includeSensitive: false, includeBodies: false, confirmSensitive: false))
+    }
+    let first = try page(nil)
+    #expect(first.totalMatched == 4)
+    #expect(first.hits.map(\.recordId) == ["late", "s"])
+    #expect(first.hits.first?.timestamp == "2026-07-10T08:00:00.123456789-01:00")
+    let cursor = try #require(first.nextCursor)
+    let second = try page(cursor)
+    #expect(second.hits.map(\.recordId) == ["b", "a"])
+    #expect(second.nextCursor == nil)
+
+    let unbounded = try engine.search(FederatedSearchRequest(query: "plan", providers: [], since: nil,
+        until: nil, limit: 10, cursor: nil, includeSensitive: false, includeBodies: false, confirmSensitive: false))
+    #expect(unbounded.hits.map(\.recordId) == ["outside", "late", "s", "b", "a", "early", "unknown"])
+}
+
+@Test func federatedSearchUsesArchiveTimeOnlyWhenSourceTimeIsAbsent() throws {
+    let root = try federatedSearchFixture("missing-time")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = ProviderArchiveStore(rootDirectory: root, now: { Date(timeIntervalSinceReferenceDate: 0) })
+    _ = try store.sync(searchBatch(provider: "drive", records: [
+        ArchiveInputRecord(id: "fallback", sourceModifiedAt: nil, fields: ["title": .string("Plan")]),
+        searchRecord("invalid", "Plan", "not-a-date"),
+    ]), budget: .defaultPolling)
+    let engine = FederatedArchiveSearch(archiveDirectory: root)
+    let bound = "2001-01-01T00:00:00Z"
+    for (since, until) in [(bound, nil), (nil, bound)] as [(String?, String?)] {
+        let page = try engine.search(FederatedSearchRequest(query: "plan", providers: [], since: since, until: until,
+            limit: 10, cursor: nil, includeSensitive: false, includeBodies: false, confirmSensitive: false))
+        #expect(page.hits.map(\.recordId) == ["fallback"])
+        #expect(page.hits.first?.timestamp == bound)
+    }
+}
+
+@Test func federatedSearchInterpretsAppleNanosecondsOnlyForMessages() throws {
+    let root = try federatedSearchFixture("messages-times")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = ProviderArchiveStore(rootDirectory: root)
+    let appleDate = "788918400500000000"
+    for provider in ["messages", "drive"] {
+        _ = try store.sync(searchBatch(provider: provider, records: [
+            searchRecord("match", "Plan", appleDate),
+            searchRecord("older", "Plan", "788918400499999999"),
+        ]), budget: .defaultPolling)
+    }
+    let page = try FederatedArchiveSearch(archiveDirectory: root).search(FederatedSearchRequest(
+        query: "plan", providers: [], since: "2026-01-01T00:00:00.5Z", until: "2026-01-01T00:00:00.500Z",
+        limit: 10, cursor: nil, includeSensitive: true, includeBodies: false, confirmSensitive: false))
+    #expect(page.hits.map(\.providerId) == ["messages"])
+    #expect(page.hits.first?.timestamp == appleDate)
+    #expect(page.hits.first?.snippetRedacted == true)
+}
+
 @Test func federatedSearchRequiresExplicitSensitiveAndBodyOptIn() throws {
     let root = try federatedSearchFixture("sensitive")
     defer { try? FileManager.default.removeItem(at: root) }
