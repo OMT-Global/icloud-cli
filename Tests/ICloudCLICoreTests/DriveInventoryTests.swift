@@ -83,6 +83,52 @@ private func mobileDocumentsFixtureURL() throws -> URL {
     #expect(files.first?.appContainer == "com~example~Notes")
 }
 
+@Test(arguments: ["list", "status"])
+func driveCommandsRejectMissingScopedPaths(command: String) throws {
+    let root = try mobileDocumentsFixtureURL()
+    let path = "com~example~Notes/not-a-file.txt"
+    final class Sink: @unchecked Sendable { var errors: [String] = [] }
+    let sink = Sink()
+    let runner = CommandRunner(output: { _ in Issue.record("Unexpected inventory for missing path") },
+                               errorOutput: { sink.errors.append($0) })
+
+    let status = runner.run(arguments: ["icloud-cli", "drive", command, "--icloud-root", root.path, "--path", path])
+
+    #expect(status == 1)
+    #expect(sink.errors.first?.contains(path) == true)
+}
+
+@Test func driveRejectsUnreadableScopedFile() throws {
+    let root = try temporaryDriveInventoryRoot(named: "unreadable")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appendingPathComponent("private.txt")
+    try Data().write(to: file)
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+    guard !FileManager.default.isReadableFile(atPath: file.path) else { return } // Privileged test runners can bypass mode bits.
+
+    #expect(throws: DriveInventoryError.self) {
+        try ICloudDriveInventoryReader(rootDirectory: root).listFilesReport(path: file.lastPathComponent)
+    }
+}
+
+@Test func driveCompletesSingleFileAndEmptyDirectoryScans() throws {
+    let root = try temporaryDriveInventoryRoot(named: "scoped")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data("synthetic".utf8).write(to: root.appendingPathComponent("one.txt"))
+    try FileManager.default.createDirectory(at: root.appendingPathComponent("empty"), withIntermediateDirectories: false)
+    let reader = ICloudDriveInventoryReader(rootDirectory: root)
+
+    let file = try reader.listFilesReport(path: "one.txt")
+    #expect(file.state == .complete)
+    #expect(file.totalAvailable == 1)
+    #expect(file.data.map(\.path) == ["one.txt"])
+
+    let directory = try reader.listFilesReport(path: "empty")
+    #expect(directory.state == .complete)
+    #expect(directory.totalAvailable == 0)
+    #expect(directory.data.isEmpty)
+}
+
 @Test func rejectsDrivePathOutsideRoot() throws {
     #expect(throws: DriveInventoryError.invalidPath("/tmp")) {
         try ICloudDriveInventoryReader(rootDirectory: try mobileDocumentsFixtureURL()).listFiles(path: "/tmp", depth: 1)

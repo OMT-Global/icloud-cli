@@ -60,13 +60,17 @@ public struct ICloudDriveSharedItem: Codable, Equatable, Sendable {
 public enum DriveInventoryError: Error, LocalizedError, Equatable {
     case missingRoot(String)
     case invalidPath(String)
+    case pathUnavailable(String)
     case crawlWorkerUnavailable
+    case crawlWorkerFailed
 
     public var errorDescription: String? {
         switch self {
         case .missingRoot(let path): return "iCloud Drive root not available: \(path)"
         case .invalidPath(let path): return "Path is outside the iCloud Drive root: \(path)"
+        case .pathUnavailable(let path): return "iCloud Drive path is missing or unreadable: \(path)"
         case .crawlWorkerUnavailable: return "Unable to start the bounded iCloud Drive crawl worker"
+        case .crawlWorkerFailed: return "Unable to finish the iCloud Drive scan. Check access or narrow --path."
         }
     }
 }
@@ -115,8 +119,12 @@ public struct ICloudDriveInventoryReader: Sendable {
         guard FileManager.default.fileExists(atPath: rootDirectory.path) else { throw DriveInventoryError.missingRoot(rootDirectory.path) }
         let startURL = try scopedURL(for: requestedPath)
         let startedAt = now()
-        let startValues = try? startURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
-        if startValues?.isDirectory != true {
+        guard FileManager.default.isReadableFile(atPath: startURL.path),
+              let startValues = try? startURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]),
+              let isDirectory = startValues.isDirectory else {
+            throw DriveInventoryError.pathUnavailable(startURL.path)
+        }
+        if !isDirectory {
             let file = fileEntry(for: startURL, values: startValues)
             return CrawlReport(providerId: "drive", state: .complete, data: [file], scannedCount: 1, resultCount: 1, totalAvailable: 1, budget: budget, elapsedMilliseconds: elapsedMilliseconds(since: startedAt), nextAction: nil)
         }
@@ -284,6 +292,13 @@ public struct ICloudDriveInventoryReader: Sendable {
                 break
             }
             _ = reader.waitForOutput(timeout: .milliseconds(10))
+        }
+
+        // Only a budget stop can explain a signal sent by terminateWorker.
+        let stoppedForBudget = box.shouldStop && process.terminationReason == .uncaughtSignal
+            && (process.terminationStatus == SIGTERM || process.terminationStatus == SIGKILL)
+        guard stoppedForBudget || (process.terminationReason == .exit && process.terminationStatus == 0) else {
+            throw DriveInventoryError.crawlWorkerFailed
         }
 
         while !reader.isFinished {

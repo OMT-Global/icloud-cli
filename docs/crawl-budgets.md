@@ -15,4 +15,6 @@ Drive list/status/errors/shared/recents and Finder tag item searches emit `iclou
 
 `watch --once` applies one explicit budget to each selected provider. A partial or timed-out provider writes a redacted failure envelope and does not prevent later providers from refreshing. Previous successful cached data is retained when available; source paths and payload values are not copied into the failure text.
 
+Drive commands exit with an error if the selected path is missing or unreadable, or if the traversal worker fails unexpectedly, even after finding some files. A readable empty directory returns a complete report with zero files. Watch records a redacted `provider-error` and retains the last successful result when a scan fails.
+
 The privacy-preserving live audit passes explicit budgets to recursive commands and finishes with aggregate pass, empty, fail, and timeout counts. It never prints command payloads.
