@@ -36,6 +36,47 @@ import Testing
     #expect(report.nextAction == nil)
 }
 
+@Test(arguments: ["exit 1", "kill -TERM $$"])
+func driveCrawlRejectsFailedWorkers(script: String) throws {
+    let root = try crawlFixture(named: "drive-worker-failure", fileCount: 1)
+    defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+    let reader = ICloudDriveInventoryReader(
+        rootDirectory: root,
+        workerExecutable: URL(fileURLWithPath: "/bin/sh"),
+        workerArguments: ["-c", script]
+    )
+
+    #expect(throws: DriveInventoryError.self) { try reader.listFilesReport() }
+}
+
+@Test func driveWorkerFailureAfterOutputPreservesLastWatchResult() throws {
+    let root = try crawlFixture(named: "drive-worker-output", fileCount: 1)
+    defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+    let cacheDirectory = root.deletingLastPathComponent().appendingPathComponent("cache")
+    let initial = CacheWatchStore(outputDirectory: cacheDirectory) { _, _ in "previous" }
+    _ = try initial.refresh(commands: ["drive-list"])
+
+    let reader = ICloudDriveInventoryReader(
+        rootDirectory: root,
+        workerExecutable: URL(fileURLWithPath: "/bin/sh"),
+        workerArguments: [
+            "-c", #"printf '%s\0' "$1"; echo private-worker-detail >&2; exit 1"#,
+            "worker", root.appendingPathComponent("com~example~App/000.txt").path,
+        ]
+    )
+    let store = CacheWatchStore(outputDirectory: cacheDirectory) { _, budget in
+        let report = try reader.listFilesReport(budget: budget)
+        return String(decoding: try JSONEncoder().encode(report), as: UTF8.self)
+    }
+
+    _ = try store.refresh(commands: ["drive-list"])
+    let cached = try store.read(command: "drive-list")
+    #expect(!cached.ok)
+    #expect(cached.data == "previous")
+    #expect(cached.failure?.code == "provider-error")
+    #expect(cached.error == "provider crawl failed")
+}
+
 @Test func driveCrawlTimeoutTerminatesBlockedWorker() throws {
     let root = try crawlFixture(named: "drive-worker-timeout", fileCount: 1)
     defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
