@@ -82,9 +82,17 @@ public struct MessagesArchiveAdapter: Sendable {
             rootDirectory: archiveDirectory,
             retention: ArchiveRetentionPolicy(tombstoneLifetimeSeconds: TimeInterval((bodyRetentionDays ?? 30) * 86_400), maximumRecords: 100_000)
         )
-        let previous = try? store.read(providerId: "messages")
-        let rows = try readRows(database: database, after: MessagesArchiveCursor(storedValue: previous?.cursor), includeBodies: includeBodies, limit: limit)
-        let currentIds = try readAllIds(database: database, limit: limit + 1)
+        let previous: ProviderArchiveDocument?
+        do {
+            previous = try store.read(providerId: "messages")
+        } catch ProviderArchiveError.missingArchive {
+            previous = nil
+        }
+        let batchLimit = min(max(limit, 1), 10_000)
+        let (rows, currentIds) = try readBatch(
+            database: database, after: MessagesArchiveCursor(storedValue: previous?.cursor),
+            includeBodies: includeBodies, limit: batchLimit
+        )
         var records = rows.map { row in
             var fields: [String: ArchiveValue] = [
                 "chatIdentifier": .string(row.chatIdentifier),
@@ -112,10 +120,10 @@ public struct MessagesArchiveAdapter: Sendable {
         let values = try database.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let fingerprint = "size:\(values.fileSize ?? 0);modified:\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)"
         let archivedIds = Set(previous?.records.filter { $0.tombstonedAt == nil }.map(\.id) ?? [])
-        let deletedIds = currentIds.count <= limit ? Array(archivedIds.subtracting(currentIds)) : []
+        let deletedIds = currentIds.map { Array(archivedIds.subtracting($0)) } ?? []
         return try store.sync(
             ArchiveSyncBatch(schemaVersion: "icloud-cli.archive-sync.v1", providerId: "messages", providerSchemaVersion: "icloud-cli.messages-archive.v1", sourceFingerprint: fingerprint, cursor: cursor, records: records, deletedIds: deletedIds, failure: nil, sensitiveFields: includeBodies ? ["body"] : nil),
-            budget: CrawlBudget(scanLimit: min(max(limit, 1), 10_000), wallClockLimitMilliseconds: 10_000)
+            budget: CrawlBudget(scanLimit: batchLimit, wallClockLimitMilliseconds: 10_000)
         )
     }
 
@@ -139,28 +147,52 @@ public struct MessagesArchiveAdapter: Sendable {
             .map { $0 }
     }
 
-    private func readRows(database: URL, after cursor: MessagesArchiveCursor?, includeBodies: Bool, limit: Int) throws -> [MessagesArchiveRow] {
-        let engine = SQLiteSnapshotQueryEngine(source: database)
-        let floor = recentMessagesFloor(after: cursor)
-        let body = includeBodies ? "body" : "NULL AS body"
-        do {
-            return try engine.query("SELECT messageId, chatIdentifier, sender, sentAt, isFromMe, \(body) FROM recent_messages \(floor) ORDER BY sentAt ASC, messageId ASC LIMIT \(min(max(limit, 1), 10000));")
-        } catch LocalInventoryError.unsupportedSchema {
-            throw LocalInventoryError.unsupportedSchema(store: database.path, detail: "unsupported Messages schema")
-        } catch {
-            let appleFloor = appleMessagesFloor(after: cursor)
-            let appleBody = includeBodies ? "m.text" : "NULL"
-            return try engine.query("""
-                SELECT CAST(m.ROWID AS TEXT) AS messageId,
-                       COALESCE(c.chat_identifier, c.guid, h.id, 'unknown') AS chatIdentifier,
-                       h.id AS sender, CAST(m.date AS TEXT) AS sentAt,
-                       COALESCE(m.is_from_me, 0) AS isFromMe, \(appleBody) AS body
-                FROM message m
-                LEFT JOIN handle h ON h.ROWID = m.handle_id
-                LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-                LEFT JOIN chat c ON c.ROWID = cmj.chat_id
-                \(appleFloor) ORDER BY m.date ASC, m.ROWID ASC LIMIT \(min(max(limit, 1), 10000));
+    private func readBatch(
+        database: URL, after cursor: MessagesArchiveCursor?, includeBodies: Bool, limit: Int
+    ) throws -> (rows: [MessagesArchiveRow], currentIds: Set<String>?) {
+        struct Table: Decodable { let name: String }
+        struct Identifier: Decodable { let id: String }
+        let engine = SQLiteSnapshotQueryEngine.production(source: database)
+        return try engine.withSnapshot { snapshot, workspace in
+            let tables: [Table] = try engine.querySnapshot(snapshot, workspace: workspace, sql: """
+                SELECT lower(name) AS name FROM sqlite_master
+                WHERE type IN ('table', 'view')
+                  AND lower(name) IN ('recent_messages', 'message', 'chat', 'handle', 'chat_message_join');
                 """)
+            let names = Set(tables.map(\.name))
+            let rowsSQL: String
+            let idsSQL: String
+            if names.contains("recent_messages") {
+                let body = includeBodies ? "body" : "NULL AS body"
+                rowsSQL = """
+                    SELECT messageId, chatIdentifier, sender, sentAt, isFromMe, \(body)
+                    FROM recent_messages \(recentMessagesFloor(after: cursor))
+                    ORDER BY sentAt ASC, messageId ASC LIMIT \(limit);
+                    """
+                idsSQL = "SELECT messageId AS id FROM recent_messages ORDER BY messageId LIMIT \(limit + 1);"
+            } else if names.isSuperset(of: ["message", "chat", "handle", "chat_message_join"]) {
+                let body = includeBodies ? "m.text" : "NULL"
+                rowsSQL = """
+                    SELECT CAST(m.ROWID AS TEXT) AS messageId,
+                           COALESCE(c.chat_identifier, c.guid, h.id, 'unknown') AS chatIdentifier,
+                           h.id AS sender, CAST(m.date AS TEXT) AS sentAt,
+                           COALESCE(m.is_from_me, 0) AS isFromMe, \(body) AS body
+                    FROM message m
+                    LEFT JOIN handle h ON h.ROWID = m.handle_id
+                    LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                    LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+                    \(appleMessagesFloor(after: cursor))
+                    ORDER BY m.date ASC, m.ROWID ASC LIMIT \(limit);
+                    """
+                idsSQL = "SELECT CAST(ROWID AS TEXT) AS id FROM message ORDER BY ROWID LIMIT \(limit + 1);"
+            } else {
+                throw LocalInventoryError.unsupportedSchema(store: database.path, detail: "unsupported Messages schema")
+            }
+
+            let rows: [MessagesArchiveRow] = try engine.querySnapshot(snapshot, workspace: workspace, sql: rowsSQL)
+            let ids: [Identifier] = try engine.querySnapshot(snapshot, workspace: workspace, sql: idsSQL)
+            // A truncated identifier scan cannot establish deletions.
+            return (rows, ids.count <= limit ? Set(ids.map(\.id)) : nil)
         }
     }
 
@@ -175,16 +207,6 @@ public struct MessagesArchiveAdapter: Sendable {
         guard let cursor, let sentAt = Int64(cursor.sentAt) else { return "" }
         guard let messageId = cursor.messageId, let rowId = Int64(messageId) else { return "WHERE m.date >= \(sentAt)" }
         return "WHERE (m.date > \(sentAt) OR (m.date = \(sentAt) AND m.ROWID > \(rowId)))"
-    }
-
-    private func readAllIds(database: URL, limit: Int) throws -> Set<String> {
-        struct Identifier: Decodable { let id: String }
-        let engine = SQLiteSnapshotQueryEngine(source: database)
-        if let rows: [Identifier] = try? engine.query("SELECT messageId AS id FROM recent_messages ORDER BY messageId LIMIT \(limit);") {
-            return Set(rows.map(\.id))
-        }
-        let rows: [Identifier] = try engine.query("SELECT CAST(ROWID AS TEXT) AS id FROM message ORDER BY ROWID LIMIT \(limit);")
-        return Set(rows.map(\.id))
     }
 
     private func sqlLiteral(_ value: String) -> String { value.replacingOccurrences(of: "'", with: "''") }
