@@ -1104,21 +1104,32 @@ public struct SnapshotReport: Codable, Equatable, Sendable {
 }
 
 public struct SnapshotBuilder: Sendable {
-    public init() {}
+    private let focusReader: FocusStatusReader
+
+    public init() {
+        self.init(focusReader: FocusStatusReader())
+    }
+
+    init(focusReader: FocusStatusReader) {
+        self.focusReader = focusReader
+    }
 
     public func build(options: MetadataOptions) -> SnapshotReport {
         let commands = options.include.isEmpty ? ["storage-status", "devices-list", "focus-status", "drive-list", "cache-status"] : options.include
         let entries = commands.map { command -> SnapshotEntry in
             do {
-                return try entry(for: command)
+                return try entry(for: command, redaction: options.redaction)
             } catch {
-                return SnapshotEntry(command: command, ok: false, summary: error.localizedDescription)
+                let summary = options.redaction == .raw
+                    ? error.localizedDescription
+                    : "Source unavailable. Run the command directly for local diagnostics."
+                return SnapshotEntry(command: command, ok: false, summary: summary)
             }
         }
         return SnapshotReport(generatedAt: ISO8601DateFormatter().string(from: Date()), redaction: options.redaction.rawValue, entries: entries)
     }
 
-    private func entry(for command: String) throws -> SnapshotEntry {
+    private func entry(for command: String, redaction: SnapshotRedaction) throws -> SnapshotEntry {
         switch command {
         case "storage-status":
             let status = try ICloudStorageStatusReader().readStatus()
@@ -1127,8 +1138,9 @@ public struct SnapshotBuilder: Sendable {
             let devices = try ICloudDevicesReader().listDevices()
             return SnapshotEntry(command: command, ok: true, summary: "\(devices.count) devices")
         case "focus-status":
-            let status = try FocusStatusReader().readStatus()
-            return SnapshotEntry(command: command, ok: true, summary: status.activeFocus ?? "none")
+            let focus = try focusReader.readStatus().activeFocus
+            let summary = focus.map { redaction == .raw ? $0 : "active" } ?? "none"
+            return SnapshotEntry(command: command, ok: true, summary: summary)
         case "drive-list":
             let files = try ICloudDriveInventoryReader().listFiles(depth: 1)
             return SnapshotEntry(command: command, ok: true, summary: "\(files.count) files")
@@ -1136,6 +1148,9 @@ public struct SnapshotBuilder: Sendable {
             let status = try CacheWatchStore().status()
             return SnapshotEntry(command: command, ok: true, summary: "\(status.count) cache files")
         default:
+            if redaction == .safe {
+                return SnapshotEntry(command: "unsupported", ok: false, summary: "Check the snapshot --include command list.")
+            }
             throw CacheWatchError.missingCommand(command)
         }
     }
