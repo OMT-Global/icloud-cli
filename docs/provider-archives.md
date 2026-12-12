@@ -8,6 +8,8 @@ Archive sync input uses `icloud-cli.archive-sync.v1`. Each batch declares a stab
 
 Stored documents use `icloud-cli.archive.v1`. The shared envelope owns cursor, fingerprint, attempt/success timestamps, freshness, counts, failure state, tombstones, and retention. Providers continue to own their `providerSchemaVersion` and field meanings. The reader migrates the legacy synthetic `icloud-cli.archive.v0` envelope and writes the migrated v1 document atomically.
 
+Before reading, migrating, or syncing an archive, the CLI checks that the stored provider matches the requested provider and that record IDs are unique across live records and tombstones. If either check fails, the CLI leaves the archive files unchanged and reports the problem without printing record IDs or contents. Verify the restored file belongs to the requested provider or restore a valid copy before retrying.
+
 Only providers declaring the `archive-metadata` capability may sync. The initial allowlist is account, backup, devices, Drive, Focus, Handoff, Shortcuts, and storage metadata. High-sensitivity providers and body/media fields fail closed until a later provider issue explicitly opts them in.
 
 ## Sync behavior

@@ -92,6 +92,55 @@ import Testing
     #expect(document.schemaVersion == "icloud-cli.archive.v1")
     #expect(document.cursor == "legacy")
     #expect(try String(contentsOf: root.appendingPathComponent("drive.json"), encoding: .utf8).contains("icloud-cli.archive.v1"))
+
+    let next = archiveBatch(records: [archiveRecord("one", title: "First")], cursor: "next")
+    let result = try store.sync(next, budget: .defaultPolling)
+    #expect(result.status.cursor == "next")
+    #expect(try store.read(providerId: "drive").records.map(\.id) == ["one"])
+}
+
+@Test(arguments: ["v0", "v1"], ["shortcuts", "drive"])
+func archiveRejectsMisplacedProvidersAndDuplicateRecords(version: String, storedProvider: String) throws {
+    let root = try archiveTestDirectory(named: "integrity")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let store = ProviderArchiveStore(rootDirectory: root)
+    let input = root.appendingPathComponent("drive.json")
+    let sibling = root.appendingPathComponent("shortcuts.json")
+    let sentinel = Data("""
+    {"schemaVersion":"icloud-cli.archive.v1","providerId":"shortcuts","providerSchemaVersion":"shortcuts.v1",
+     "cursor":"keep","freshness":"fresh","activeItemCount":0,"tombstoneCount":0,"totalRecordCount":0,"records":[]}
+    """.utf8)
+    try sentinel.write(to: sibling)
+
+    let duplicate = storedProvider == "drive"
+    let secondID = duplicate ? "private-id" : "other-id"
+    let state = version == "v0"
+        ? #""updatedAt":"2026-01-01T00:00:00Z""#
+        : #""freshness":"fresh","activeItemCount":1,"tombstoneCount":1,"totalRecordCount":2"#
+    let original = Data("""
+    {"schemaVersion":"icloud-cli.archive.\(version)","providerId":"\(storedProvider)",
+     "providerSchemaVersion":"\(storedProvider).v1",\(state),"records":[
+        {"id":"private-id","archivedAt":"2026-01-01T00:00:00Z","fields":{"title":"private-title"}},
+        {"id":"\(secondID)","archivedAt":"2026-01-01T00:00:00Z","tombstonedAt":"2026-01-02T00:00:00Z"}
+    ]}
+    """.utf8)
+    try original.write(to: input)
+
+    let error = try #require(throws: ProviderArchiveError.self) {
+        try store.read(providerId: "drive")
+    }
+    #expect(error.localizedDescription.contains(duplicate ? "duplicate" : "provider"))
+    #expect(!error.localizedDescription.contains("private-id"))
+    #expect(!error.localizedDescription.contains("private-title"))
+    #expect(try Data(contentsOf: input) == original)
+    #expect(try Data(contentsOf: sibling) == sentinel)
+
+    #expect(throws: error) {
+        try store.sync(archiveBatch(records: [archiveRecord("new", title: "New")]), budget: .defaultPolling)
+    }
+    #expect(try Data(contentsOf: input) == original)
+    #expect(try Data(contentsOf: sibling) == sentinel)
 }
 
 @Test func archiveStorageUsesPrivatePermissions() throws {

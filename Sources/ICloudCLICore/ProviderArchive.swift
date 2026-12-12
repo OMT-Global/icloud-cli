@@ -189,6 +189,8 @@ public enum ProviderArchiveError: Error, LocalizedError, Equatable {
     case invalidProviderId(String)
     case providerNotArchivable(String)
     case providerMismatch(expected: String, actual: String)
+    case storedProviderMismatch
+    case duplicateRecordID
     case sensitiveField(String)
     case missingArchive(String)
     case inputTooLarge(Int64)
@@ -200,6 +202,8 @@ public enum ProviderArchiveError: Error, LocalizedError, Equatable {
         case .invalidProviderId(let provider): return "Invalid archive provider id: \(provider)"
         case .providerNotArchivable(let provider): return "Provider is not approved for metadata archiving: \(provider)"
         case .providerMismatch(let expected, let actual): return "Archive batch provider mismatch: expected \(expected), found \(actual)"
+        case .storedProviderMismatch: return "Stored archive provider does not match the requested provider. Check the restored file."
+        case .duplicateRecordID: return "Stored archive contains duplicate record IDs. Restore a valid copy before syncing."
         case .sensitiveField(let field): return "Archive batch contains a high-sensitivity field that is not opted in: \(field)"
         case .missingArchive(let provider): return "No provider archive found for \(provider)"
         case .inputTooLarge(let bytes): return "Archive sync input exceeds the 16 MiB safety limit: \(bytes) bytes"
@@ -317,10 +321,12 @@ public struct ProviderArchiveStore: Sendable {
         let data = try Data(contentsOf: url)
         if let document = try? JSONDecoder().decode(ProviderArchiveDocument.self, from: data) {
             guard document.schemaVersion == "icloud-cli.archive.v1" else { throw ProviderArchiveError.unsupportedArchiveSchema(document.schemaVersion) }
+            try validateStoredArchive(provider: document.providerId, expected: providerId, records: document.records)
             return document
         }
         let legacy = try JSONDecoder().decode(LegacyArchiveV0.self, from: data)
         guard legacy.schemaVersion == "icloud-cli.archive.v0" else { throw ProviderArchiveError.unsupportedArchiveSchema(legacy.schemaVersion) }
+        try validateStoredArchive(provider: legacy.providerId, expected: providerId, records: legacy.records)
         let migrated = ProviderArchiveDocument(
             schemaVersion: "icloud-cli.archive.v1",
             providerId: legacy.providerId,
@@ -342,6 +348,14 @@ public struct ProviderArchiveStore: Sendable {
 
     public func status(providerId: String) throws -> ArchiveProviderStatus {
         status(for: try read(providerId: providerId), now: now())
+    }
+
+    private func validateStoredArchive(provider: String, expected: String, records: [ArchivedRecord]) throws {
+        guard provider == expected else { throw ProviderArchiveError.storedProviderMismatch }
+        var ids = Set<String>(minimumCapacity: records.count)
+        for record in records {
+            guard ids.insert(record.id).inserted else { throw ProviderArchiveError.duplicateRecordID }
+        }
     }
 
     private func validate(_ batch: ArchiveSyncBatch) throws {
