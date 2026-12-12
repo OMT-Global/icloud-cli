@@ -88,3 +88,49 @@ private let fixtures = URL(fileURLWithPath: #filePath)
     let focus = FocusStatus(activeFocus: nil, startedAt: nil, endsAt: nil, allFocusModes: [])
     #expect(try runner.render(focus, format: .text) == "Focus: none")
 }
+
+@Test func snapshotDoesNotEchoUnsupportedIncludesIntoSafeExports() throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: output) }
+    let runner = CommandRunner(output: { _ in })
+    let arguments = ["icloud-cli", "snapshot", "--include", "private-label", "--output", output.path]
+
+    for flags in [[], ["--redaction", "safe"]] {
+        #expect(runner.run(arguments: arguments + flags) == 0)
+        let data = try Data(contentsOf: output)
+        let report = try JSONDecoder().decode(SnapshotReport.self, from: data)
+        #expect(report.redaction == "safe")
+        #expect(report.entries.map(\.ok) == [false])
+        #expect(!String(decoding: data, as: UTF8.self).contains("private-label"))
+    }
+
+    #expect(runner.run(arguments: arguments + ["--redaction", "raw"]) == 0)
+    let raw = try JSONDecoder().decode(SnapshotReport.self, from: Data(contentsOf: output))
+    #expect(raw.entries.first?.command == "private-label")
+    #expect(raw.entries.first?.summary.contains("private-label") == true)
+}
+
+@Test func snapshotProtectsFocusNameAndLocalDiagnostics() throws {
+    let builder = SnapshotBuilder(focusReader: FocusStatusReader(focusDirectory: fixtures.appendingPathComponent("Focus")))
+    let commands = ["focus-status", "unknown", "focus-status"]
+    let safe = builder.build(options: MetadataOptions(include: commands))
+    #expect(safe.entries.map(\.command) == ["focus-status", "unsupported", "focus-status"])
+    #expect(safe.entries.map(\.ok) == [true, false, true])
+    #expect(safe.entries.first?.summary == "active")
+    #expect(!(try CommandRunner().render(safe, format: .text)).contains("Work"))
+
+    let raw = builder.build(options: MetadataOptions(include: commands, redaction: .raw))
+    #expect(raw.entries.first?.summary == "Work")
+
+    let missing = fixtures.appendingPathComponent("missing-private-directory")
+    let failing = SnapshotBuilder(focusReader: FocusStatusReader(focusDirectory: missing))
+    let failure = failing.build(options: MetadataOptions(include: ["focus-status"], redaction: .safe))
+    let entry = try #require(failure.entries.first)
+    #expect(entry.command == "focus-status")
+    #expect(!entry.ok)
+    #expect(entry.summary.contains("Run the command directly"))
+    #expect(!(try CommandRunner().render(failure, format: .json)).contains("missing-private-directory"))
+
+    let diagnostic = failing.build(options: MetadataOptions(include: ["focus-status"], redaction: .raw))
+    #expect(diagnostic.entries.first?.summary.contains(missing.path) == true)
+}

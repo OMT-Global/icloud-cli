@@ -138,4 +138,6 @@ High-sensitivity gates:
 
 `icloud-cli snapshot` composes lower-risk command summaries into one redacted operator payload for terminal use and OpenClaw polling. The default snapshot excludes Safari history, Messages, Contacts, Mail recent headers, Find My people, Health, raw CloudTabs URLs, Notes bodies, and location coordinates.
 
+By default, `snapshot --redaction safe` reports Focus as `active` or `none`, gives generic guidance when a source fails, and labels unknown `--include` values as `unsupported`. The same rules apply to terminal output and `--output` files. For local troubleshooting, `--redaction raw` preserves the Focus name, failed source diagnostics (which may contain local paths), and unsupported input values. Keep raw reports out of logs and OpenClaw status responses.
+
 `icloud-cli permissions doctor` probes source path existence/readability only. It does not decode plist/SQLite payloads and does not require `--confirm-sensitive`; sensitive commands are reported as `needs-confirm-sensitive` so automation can distinguish permission issues from explicit operator gates.
